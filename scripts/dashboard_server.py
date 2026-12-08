@@ -7638,6 +7638,74 @@ def _intraday_ledger_dates(data_dir: Path) -> list[date_type]:
     return sorted(set(result))
 
 
+_INTRADAY_BACKFILL_DATES_CACHE: dict[str, Any] = {"signature": None, "dates": frozenset()}
+
+
+def _intraday_backfill_covered_dates(data_dir: Path) -> frozenset[date_type]:
+    """本地回补窗口缓存（腾讯5分钟K线，``data/intraday-pnl-backfill/symbols/*.json``）
+    覆盖到的交易日集合。只读本地缓存、不发网络；bars 的键就是 ISO 日期。
+
+    以（文件名, mtime）集合为签名做进程内缓存：面板每次刷新都会调 /dates，
+    不加缓存就要反复解析 ~1.6MB 的窗口文档。
+    """
+    try:
+        symbol_dir = data_dir / "symbols"
+        entries = sorted(path for path in symbol_dir.iterdir()
+                         if path.suffix == ".json" and not path.name.startswith("."))
+    except OSError:
+        return frozenset()
+    signature = []
+    for path in entries:
+        try:
+            signature.append((path.name, path.stat().st_mtime_ns))
+        except OSError:
+            continue
+    signature = tuple(signature)
+    if signature and signature == _INTRADAY_BACKFILL_DATES_CACHE.get("signature"):
+        return _INTRADAY_BACKFILL_DATES_CACHE["dates"]
+
+    covered: set[date_type] = set()
+    for name, _mtime in signature:
+        try:
+            document = json.loads((data_dir / "symbols" / name).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        bars = document.get("bars")
+        if not isinstance(bars, dict):
+            continue
+        for key in bars:
+            try:
+                covered.add(date_type.fromisoformat(str(key)[:10]))
+            except ValueError:
+                continue
+    result = frozenset(covered)
+    _INTRADAY_BACKFILL_DATES_CACHE["signature"] = signature
+    _INTRADAY_BACKFILL_DATES_CACHE["dates"] = result
+    return result
+
+
+def _merge_intraday_pnl_dates(
+    ledger_dates: set[date_type],
+    covered_dates: set[date_type],
+    today: date_type,
+    retention_days: int,
+) -> tuple[list[date_type], list[date_type]]:
+    """合并台账日期与"本地回补窗口可静态重建"的缺失交易日。
+
+    返回 (all_dates, estimated_dates)：可回补日 = 缓存覆盖 ∩ 保留窗口 ∩ 严格早于
+    今天（今天走盘中实时口径，不进历史回看）。历史缺口（如停机日）由此浮出，
+    前端选中后由回补窗口给出估算曲线；缓存未覆盖的缺口仍不出现（宁缺勿造）。
+    """
+    retention_days = max(0, int(retention_days or 0))
+    retention_start = today - timedelta(days=retention_days - 1) if retention_days else None
+    estimable = {
+        day for day in covered_dates
+        if day < today and (retention_start is None or day >= retention_start)
+    }
+    estimated = sorted(estimable - ledger_dates)
+    return sorted(ledger_dates | estimable), estimated
+
+
 def get_intraday_pnl_dates_payload(
     portfolio_id: str = MAIN_PORTFOLIO_ID,
 ) -> dict[str, Any]:
@@ -7648,16 +7716,26 @@ def get_intraday_pnl_dates_payload(
     if entry is None:
         raise ValueError(f"未知组合：{portfolio_id}")
     store = _intraday_store_for(portfolio_id)
-    dates = _intraday_ledger_dates(store.data_dir)
+    ledger_dates = set(_intraday_ledger_dates(store.data_dir))
+    retention_days = _intraday_retention_days()
+    covered = _intraday_backfill_covered_dates(INTRADAY_BACKFILL_DATA_DIR)
+    all_dates, estimated_dates = _merge_intraday_pnl_dates(
+        ledger_dates, covered, _now().date(), retention_days,
+    )
     return {
         "schema_version": "intraday-pnl-dates.api.v1",
         "ok": True,
         "portfolio_id": portfolio_id,
         "portfolio_label": entry["label"],
         "generated_at": _now().isoformat(timespec="seconds"),
-        "dates": [item.isoformat() for item in dates],
-        "retention_days": _intraday_retention_days(),
-        "note": "日期为本地盘中盈亏台账已记录的交易日；超过保留期的台账会被定期清理。",
+        "dates": [item.isoformat() for item in all_dates],
+        "estimated_dates": [item.isoformat() for item in estimated_dates],
+        "retention_days": retention_days,
+        "note": (
+            "日期为本地盘中盈亏台账已记录的交易日；estimated_dates 为台账缺失但本地"
+            "回补窗口可静态重建的交易日（如停机日，曲线为估算口径）。"
+            "超过保留期的台账会被定期清理。"
+        ),
     }
 
 
