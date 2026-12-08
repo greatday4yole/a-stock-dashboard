@@ -180,6 +180,10 @@ def main() -> int:
         if not args.fast:
             save(f"paper-t{suffix}", f"/api/paper-t{query}", timeout=240)
             save(f"paper-t-history{suffix}", f"/api/paper-t/history{query}", timeout=120)
+            # 回本测算（蒙特卡洛）与持仓基本面较慢，仅全量导出；--fast 运行由
+            # build_site.py 复用上一轮加密快照补齐。
+            save(f"breakeven{suffix}", f"/api/breakeven{query}", timeout=180)
+            save(f"holding-fundamentals{suffix}", f"/api/holding-fundamentals{query}", timeout=180)
         else:
             log(f"skip slow paper-t{suffix}")
 

@@ -1084,7 +1084,7 @@ async function refreshAll(manual = false) {
   try {
     if (compareActive()) {
       // 比较页：行情接口仍取主组合快照以驱动共享的市场大盘模块。
-      await Promise.allSettled([refreshQuotes(), refreshCompare(manual), refreshHealth()]);
+      await Promise.allSettled([refreshQuotes(), refreshCompare(manual), refreshHealth(), refreshFundamentals(manual)]);
       return;
     }
     const intradayPnlRequest = refreshIntradayPnl(manual);
@@ -1098,8 +1098,10 @@ async function refreshAll(manual = false) {
     // 它耗时明显长于行情轮询，因此不阻塞其它面板的渲染。
     const breakevenRequest = refreshBreakeven(manual);
     const etfBroadRequest = refreshEtfBroad(manual);
+    // 基本面按组合取数，必须随 refreshAll 一起刷新，否则切换组合后仍是旧组合的财报。
+    const fundamentalsRequest = refreshFundamentals(manual);
     if (unified) {
-      await Promise.allSettled([refreshHealth(), intradayPnlRequest, intradayHistoryRequest, dailyPnlHistoryRequest, personalIndexRequest, schoolSignalRequest, breakevenRequest, etfBroadRequest]);
+      await Promise.allSettled([refreshHealth(), intradayPnlRequest, intradayHistoryRequest, dailyPnlHistoryRequest, personalIndexRequest, schoolSignalRequest, breakevenRequest, etfBroadRequest, fundamentalsRequest]);
     } else {
       await Promise.allSettled([
         refreshQuotes(),
@@ -1113,6 +1115,7 @@ async function refreshAll(manual = false) {
         schoolSignalRequest,
         breakevenRequest,
         etfBroadRequest,
+        fundamentalsRequest,
       ]);
       if (viewIsCurrent(generation)) renderDecisionModules();
     }
@@ -2381,6 +2384,8 @@ function clearPortfolioViewState() {
   state.dailyPnlHistory = null;
   state.decisionPayload = null;
   state.positions = [];
+  // 基本面随组合取数，切换组合必须清空，避免继续渲染上一个组合的财报口径。
+  state.fundamentals = null;
   // 做T计划走 /api/tomorrow-plans（主组合口径，不随组合切换失效），
   // 这里只重置签名，让底部做T参考表按新组合的持仓重新铺行。
   state.tPlanSignature = "";
@@ -7823,8 +7828,12 @@ async function refreshFundamentals(force = false) {
   state.fundamentalsLoading = true;
   state.fundamentalsRequestedAt = Date.now();
   try {
-    const suffix = force ? "?refresh=1" : "";
-    const payload = await fetchJson(`/api/holding-fundamentals${suffix}`, 30_000);
+    // 基本面按当前组合取数：切换组合后不能继续展示主组合的财报口径。
+    const url = portfolioQuery("/api/holding-fundamentals");
+    const payload = await fetchJson(
+      force ? `${url}${url.includes("?") ? "&" : "?"}refresh=1` : url,
+      30_000,
+    );
     if (payload?.ok === false) throw new Error(payload?.error || "fetch failed");
     state.fundamentals = payload;
     renderPositions();
