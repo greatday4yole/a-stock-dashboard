@@ -244,7 +244,7 @@ test("组件 DOM 引用完整且不会主动触发上游强制刷新", () => {
   assert.doesNotMatch(source, /nodeIntegration\s*:\s*true/);
 });
 
-test("交易时段浮动置顶显示，收盘后自动隐藏，并保留安全隔离", () => {
+test("交易日浮动置顶显示并保留安全隔离", () => {
   assert.match(mainSource, /setAlwaysOnTop\(enabled, "floating"\)/);
   assert.match(mainSource, /setVisibleOnAllWorkspaces\(true, \{ visibleOnFullScreen: true \}\)/);
   assert.match(mainSource, /showInactive\(\)/);
@@ -275,14 +275,22 @@ test("交易时段浮动置顶显示，收盘后自动隐藏，并保留安全�
   assert.doesNotMatch(nativeSource, /addGlobalMonitorForEventsMatchingMask/);
 });
 
-test("上海时区的交易窗口决定显示时段", () => {
+test("交易日全天显示，非交易日隐藏", () => {
   const at = (iso) => new Date(iso);
-  assert.equal(schedule.shouldDisplay(at("2026-11-02T01:14:00Z"), "auction"), false); // 09:14
-  assert.equal(schedule.shouldDisplay(at("2026-11-02T01:15:00Z"), "auction"), true); // 09:15
+  // 2026-11-02 周一、2026-10-31 周六（上海时区）
+  // 交易日：盘前、盘中、午休、收盘后、夜间均显示（非交易时段展示最近一次数据）
+  assert.equal(schedule.shouldDisplay(at("2026-11-02T00:10:00Z"), "pre_open"), true); // 08:10
+  assert.equal(schedule.shouldDisplay(at("2026-11-02T01:14:00Z"), "auction"), true); // 09:14
   assert.equal(schedule.shouldDisplay(at("2026-11-02T04:00:00Z"), "lunch"), true); // 12:00
-  assert.equal(schedule.shouldDisplay(at("2026-11-02T07:04:00Z"), "post_close"), true); // 15:04
-  assert.equal(schedule.shouldDisplay(at("2026-11-02T07:05:00Z"), "post_close"), false); // 15:05
+  assert.equal(schedule.shouldDisplay(at("2026-11-02T07:30:00Z"), "post_close"), true); // 15:30
+  assert.equal(schedule.shouldDisplay(at("2026-11-02T14:00:00Z"), "overnight"), true); // 22:00
+  // 非交易日：节假日/周末一律隐藏，与时间点无关
   assert.equal(schedule.shouldDisplay(at("2026-11-02T02:00:00Z"), "holiday"), false);
   assert.equal(schedule.shouldDisplay(at("2026-11-02T02:00:00Z"), "weekend"), false);
+  assert.equal(schedule.shouldDisplay(at("2026-11-02T02:00:00Z"), "non_trading"), false);
   assert.equal(schedule.shouldDisplay(at("2026-10-31T02:00:00Z"), "open"), false); // 周六 10:00
+  // 相位未知时按工作日兜底：交易日不因接口缺失而隐藏
+  assert.equal(schedule.shouldDisplay(at("2026-11-02T02:00:00Z"), ""), true);
+  assert.equal(schedule.isTradingDay(at("2026-11-02T14:00:00Z"), "overnight"), true);
+  assert.equal(schedule.isTradingDay(at("2026-10-31T02:00:00Z"), "open"), false);
 });

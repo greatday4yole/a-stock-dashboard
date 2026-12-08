@@ -1,10 +1,13 @@
 "use strict";
 
-// 桌面盈亏组件只在 A 股交易窗口内显示。日期按上海时区判断，避免系统时区影响；
-// 法定节假日由看板接口返回的 market_phase 兜底（weekend/holiday/non_trading）。
+// 桌面盈亏组件在【交易日全天】显示（00:00–24:00）：交易日盘中正常刷新，盘前/
+// 午休/收盘后/夜间展示最近一次数据（组件自带 stale 状态点，不伪造实时）。
+// 非交易日（周末与法定节假日，由看板接口 market_phase 兜底）保持隐藏。
+// 日期一律按上海时区判断，避免系统时区影响。
+//
+// 2026-12-08 调整：原实现只在 09:15–15:05 显示，收盘后组件自动消失；现改为
+// 交易日全天可显示，仅非交易日隐藏（用户要求"交易日非交易时段也显示到桌面"）。
 
-const DISPLAY_START_MINUTES = 9 * 60 + 15; // 09:15 集合竞价开始
-const DISPLAY_END_MINUTES = 15 * 60 + 5; // 15:00 收盘后保留 5 分钟收盘点位
 const HIDDEN_PHASES = Object.freeze(["weekend", "holiday", "non_trading"]);
 
 function shanghaiClock(now = new Date()) {
@@ -21,22 +24,22 @@ function shanghaiClock(now = new Date()) {
   };
 }
 
-function isTradingDisplayWindow(now = new Date()) {
-  const { weekday, minutes } = shanghaiClock(now);
+// 交易日 = 周一至周五且接口未报告周末/节假日；与时间点无关（全天显示）。
+// 相位未知（看板未连接等）时按工作日兜底：交易日仍应显示；节假日只能依赖
+// 接口的 holiday 相位识别（与 chinese-calendar 缺失/年份不支持时的回退口径一致）。
+function isTradingDay(now = new Date(), marketPhase = "") {
+  const { weekday } = shanghaiClock(now);
   if (weekday === "Sat" || weekday === "Sun") return false;
-  return minutes >= DISPLAY_START_MINUTES && minutes < DISPLAY_END_MINUTES;
-}
-
-function shouldDisplay(now = new Date(), marketPhase = "") {
-  if (!isTradingDisplayWindow(now)) return false;
   return !HIDDEN_PHASES.includes(String(marketPhase || "").toLowerCase());
 }
 
+function shouldDisplay(now = new Date(), marketPhase = "") {
+  return isTradingDay(now, marketPhase);
+}
+
 module.exports = {
-  DISPLAY_START_MINUTES,
-  DISPLAY_END_MINUTES,
   HIDDEN_PHASES,
   shanghaiClock,
-  isTradingDisplayWindow,
+  isTradingDay,
   shouldDisplay,
 };
