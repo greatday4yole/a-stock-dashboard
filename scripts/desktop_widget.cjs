@@ -94,28 +94,42 @@ function readSavedPinned() {
   return readSavedState().pinned !== false;
 }
 
-function boundsAreVisible(bounds) {
-  if (!Number.isFinite(bounds.x) || !Number.isFinite(bounds.y)) return false;
-  const width = bounds.width || DEFAULT_BOUNDS.width;
-  const height = bounds.height || DEFAULT_BOUNDS.height;
-  return screen.getAllDisplays().some((display) => {
-    const area = display.workArea;
-    const overlapWidth = Math.min(bounds.x + width, area.x + area.width) - Math.max(bounds.x, area.x);
-    const overlapHeight = Math.min(bounds.y + height, area.y + area.height) - Math.max(bounds.y, area.y);
-    return overlapWidth >= 80 && overlapHeight >= 60;
-  });
+function clampBoundsToVisibleArea(bounds) {
+  // 把窗口钳制进"距窗口中心最近"的显示器工作区：换过显示器/缩放/拔掉外接屏后，
+  // 旧保存位置可能落在工作区外（如压进 Dock 区或屏幕边缘），只靠重叠阈值判断
+  // 仍会留下一条几乎看不见的细边。2026-12-09：用户反馈交易日组件"消失"，
+  // 排查发现保存位置在屏幕最底部边缘。
+  const width = Math.min(Math.max(Number(bounds.width) || DEFAULT_BOUNDS.width, MIN_BOUNDS.width), MAX_BOUNDS.width);
+  const height = Math.min(Math.max(Number(bounds.height) || DEFAULT_BOUNDS.height, MIN_BOUNDS.height), MAX_BOUNDS.height);
+  const displays = screen.getAllDisplays();
+  const cx = (Number.isFinite(Number(bounds.x)) ? Number(bounds.x) : 0) + width / 2;
+  const cy = (Number.isFinite(Number(bounds.y)) ? Number(bounds.y) : 0) + height / 2;
+  let area = screen.getPrimaryDisplay().workArea;
+  let bestDist = Infinity;
+  for (const display of displays) {
+    const candidate = display.workArea;
+    const dx = Math.max(candidate.x - cx, 0, cx - (candidate.x + candidate.width));
+    const dy = Math.max(candidate.y - cy, 0, cy - (candidate.y + candidate.height));
+    const dist = dx * dx + dy * dy;
+    if (dist < bestDist) {
+      bestDist = dist;
+      area = candidate;
+    }
+  }
+  const maxX = Math.max(area.x, area.x + area.width - width);
+  const maxY = Math.max(area.y, area.y + area.height - height);
+  const x = Number.isFinite(Number(bounds.x)) ? Number(bounds.x) : area.x;
+  const y = Number.isFinite(Number(bounds.y)) ? Number(bounds.y) : area.y;
+  return {
+    width,
+    height,
+    x: Math.round(Math.min(Math.max(x, area.x), maxX)),
+    y: Math.round(Math.min(Math.max(y, area.y), maxY)),
+  };
 }
 
 function initialBounds() {
-  const saved = readSavedBounds();
-  const bounds = { ...DEFAULT_BOUNDS, ...saved };
-  if (boundsAreVisible(bounds)) return bounds;
-  const area = screen.getPrimaryDisplay().workArea;
-  return {
-    ...bounds,
-    x: Math.round(area.x + area.width - bounds.width - 20),
-    y: Math.round(area.y + 20),
-  };
+  return clampBoundsToVisibleArea({ ...DEFAULT_BOUNDS, ...readSavedBounds() });
 }
 
 function saveBounds() {
@@ -172,6 +186,18 @@ function applyVisibility() {
     pointerDrag = null;
     resizeDrag = null;
   }
+  // 可见性状态变化写日志，便于排查"组件没显示"类问题（stdout → widget.log）。
+  console.log(`[widget] ${new Date().toISOString()} visible=${visible} ` +
+    `phase=${marketPhase || "-"} bounds=${JSON.stringify(widgetWindow.getBounds())}`);
+}
+
+function reclampWindow() {
+  // 显示器插拔/分辨率变化后重新钳制，避免窗口留在已不存在的工作区外。
+  if (!widgetWindow || widgetWindow.isDestroyed()) return;
+  const next = clampBoundsToVisibleArea(widgetWindow.getBounds());
+  widgetWindow.setBounds(next);
+  saveBounds();
+  console.log(`[widget] display change → bounds=${JSON.stringify(next)}`);
 }
 
 function startVisibilityScheduler() {
@@ -243,6 +269,11 @@ function createWidgetWindow() {
     retryTimer = setTimeout(() => void reloadWidget(), 5000);
     console.warn(`看板服务暂不可用，5 秒后重试：${validatedURL}`);
   });
+  // 启动即把"钳制后的位置"持久化：旧保存位置若在工作区外（换屏/缩放/Dock 遮挡），
+  // 下次启动不会再沿用坏值；显示器变化时重新钳制。
+  saveBounds();
+  screen.on("display-removed", reclampWindow);
+  screen.on("display-metrics-changed", reclampWindow);
   loadWidget();
 }
 
