@@ -45,16 +45,13 @@ jobs:
       - name: Install runtime dependencies
         run: pip install -r requirements-ci.txt
 
-      - name: Test static exporter
-        run: python -m unittest discover -s tests -v
-
-      - name: Restore previous encrypted snapshot
+      - name: Restore previous public snapshot
         uses: actions/cache/restore@v4
         with:
           path: previous/static-api
-          key: static-api-full-${{ hashFiles('build/crypto-meta.json') }}-${{ github.run_id }}
+          key: static-api-public-v1-${{ github.run_id }}
           restore-keys: |
-            static-api-full-${{ hashFiles('build/crypto-meta.json') }}-
+            static-api-public-v1-
 
       - name: Decrypt runtime data bundle
         env:
@@ -69,6 +66,12 @@ jobs:
           rm -f /tmp/source-data.tar.gz
           test -f config/portfolio.json
           test -f data/dashboard-quote-cache.json
+
+      - name: Test server and static exporter
+        run: python -m unittest discover -s tests -v
+
+      - name: Test frontend adapters and desktop widget
+        run: node --test tests/static_api_shim.test.mjs tests/desktop_widget.test.mjs
 
       - name: Align quote-cache mtimes
         run: |
@@ -125,18 +128,16 @@ jobs:
           fi
           ls -lh export/static-api | tail -5
 
-      - name: Build encrypted static site
-        env:
-          SITE_PASSWORD: ${{ secrets.SITE_PASSWORD }}
+      - name: Build public static site
         run: |
           set -euo pipefail
           if [ "${FULL_REFRESH}" = "true" ]; then
-            python build/build_site.py --password "$SITE_PASSWORD" --previous previous --full
+            python build/build_site.py --previous previous --full
           else
-            python build/build_site.py --password "$SITE_PASSWORD" --previous previous
+            python build/build_site.py --previous previous
           fi
 
-      - name: Save encrypted snapshot for fast runs
+      - name: Save public snapshot for fast runs
         if: env.FULL_REFRESH == 'true'
         run: |
           set -euo pipefail
@@ -144,12 +145,12 @@ jobs:
           rm -rf previous/static-api
           cp -a site/static-api previous/static-api
 
-      - name: Save previous encrypted snapshot cache
+      - name: Save previous public snapshot cache
         if: env.FULL_REFRESH == 'true'
         uses: actions/cache/save@v4
         with:
           path: previous/static-api
-          key: static-api-full-${{ hashFiles('build/crypto-meta.json') }}-${{ github.run_id }}
+          key: static-api-public-v1-${{ github.run_id }}
 
       - name: Publish site to gh-pages
         uses: peaceiris/actions-gh-pages@v4

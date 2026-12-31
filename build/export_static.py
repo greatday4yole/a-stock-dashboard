@@ -22,7 +22,7 @@ from typing import Any
 SAFE_ID = re.compile(r"^[A-Za-z0-9._-]+$")
 SLOW_KEYS = {"tomorrow-plans", "paper-t", "paper-t-history"}
 # 5 分钟 fast run 只重抓核心海外标的图表；其余全球图表沿用最近一次完整
-# 构建的加密缓存，避免 169 个 key 每 5 分钟全部重抓导致任务排队。
+# 构建的公开明文缓存，避免 169 个 key 每 5 分钟全部重抓导致任务排队。
 FAST_GLOBAL_CHART_SYMBOLS = {
     "hkHSI", "hkHSTECH", "usINX", "usIXIC", "usNDX", "usDJI",
     "usNVDA", "usMU", "usSOXX", "usSMH", "b_SKHYNIX", "b_SAMSUNG",
@@ -181,7 +181,7 @@ def main() -> int:
             save(f"paper-t{suffix}", f"/api/paper-t{query}", timeout=240)
             save(f"paper-t-history{suffix}", f"/api/paper-t/history{query}", timeout=120)
             # 回本测算（蒙特卡洛）与持仓基本面较慢，仅全量导出；--fast 运行由
-            # build_site.py 复用上一轮加密快照补齐。
+            # build_site.py 复用上一轮公开明文快照补齐。
             save(f"breakeven{suffix}", f"/api/breakeven{query}", timeout=180)
             save(f"holding-fundamentals{suffix}", f"/api/holding-fundamentals{query}", timeout=180)
         else:

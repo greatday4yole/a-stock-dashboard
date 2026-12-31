@@ -4,4 +4,3 @@ pandas==2.3.3
 numpy==2.0.2
 stockstats==0.6.8
 chinese-calendar==1.11.0
-cryptography>=42.0

@@ -45,6 +45,7 @@ cp "$PROJECT/dashboard/widget.html" \
    "$ROOT/dashboard/"
 mkdir -p "$ROOT/tests"
 cp "$PROJECT/tests/desktop_widget.test.mjs" "$ROOT/tests/"
+cp "$PROJECT/tests/test_dashboard_server.py" "$ROOT/tests/"
 
 if [[ "$CODE_ONLY" -eq 1 ]]; then
   echo "[sync] code-only: preserving encrypted data bundle"

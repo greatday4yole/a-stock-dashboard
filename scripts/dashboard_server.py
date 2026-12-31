@@ -305,6 +305,10 @@ EASTMONEY_ANNOUNCEMENTS = "https://np-anotice-stock.eastmoney.com/api/security/a
 
 QUOTE_TTL_SECONDS = 3.0
 QUOTE_MAX_STALE_SECONDS = 300.0
+# 收盘后等待竞价成交价落定，再补抓一次终盘价，避免 15:00:0x 抓到未结算快照。
+FINAL_CLOSE_CAPTURE_GRACE_SECONDS = 60.0
+# 盘后补抓失败后的重试间隔，避免浏览器轮询在行情源故障时反复触发抓取。
+FINAL_CLOSE_CAPTURE_RETRY_SECONDS = 300.0
 QUOTE_CACHE_SCHEMA_VERSION = "dashboard-quote-cache.v1"
 QUOTE_CACHE_MAX_BYTES = 5 * 1024 * 1024
 NEWS_TTL_SECONDS = 600.0
@@ -779,6 +783,8 @@ QUOTE_CACHE: dict[str, Any] = {
     "monotonic": 0.0,
     "last_error": "",
     "refreshing": False,
+    # Throttles the closed-phase final-close capture after a failed attempt.
+    "final_capture_attempt_monotonic": 0.0,
 }
 
 # 最近一次行情刷新拿到的原始行情（腾讯口径，含成交量/时间戳）。
@@ -1000,17 +1006,100 @@ def _background_refresh_profile(at: datetime | None = None) -> dict[str, Any]:
     }
 
 
+def _latest_completed_session_close(at: datetime | None = None) -> datetime | None:
+    """Return the 15:00 close of the most recently completed A-share session.
+
+    Holidays and weekends resolve back to the previous trading day; today only
+    counts once its own 15:00 close has passed.
+    """
+
+    observed = (at or _now()).astimezone(CN_TZ)
+    current = observed.time().replace(tzinfo=None)
+    session_day: date_type | None = None
+    is_session_date, _ = _a_share_session_date(observed.date())
+    if is_session_date and current >= daytime(15, 0):
+        session_day = observed.date()
+    else:
+        for offset in range(1, 15):
+            candidate = observed.date() - timedelta(days=offset)
+            is_session, _ = _a_share_session_date(candidate)
+            if is_session:
+                session_day = candidate
+                break
+    if session_day is None:
+        return None
+    return datetime.combine(session_day, daytime(15, 0), tzinfo=CN_TZ)
+
+
+def _cached_freshest_quote_time() -> datetime | None:
+    with QUOTE_LOCK:
+        payload = QUOTE_CACHE.get("payload")
+    if not isinstance(payload, dict):
+        return None
+    status = payload.get("market_status")
+    if not isinstance(status, dict):
+        return None
+    return _parse_quote_datetime(status.get("quote_time"))
+
+
+def _final_close_capture_due(at: datetime | None = None) -> bool:
+    """Whether the cached quotes still predate the latest session close.
+
+    During the closing call auction (14:57–15:00) the public "current price"
+    can stay at the last continuous-trading print until the 15:00 match.  The
+    normal live gate stops all quote I/O at 15:00, so without this one-shot
+    capture the dashboard keeps a pre-close price all evening and reports a
+    wrong day P&L.  Allow exactly one extra capture while the newest cached
+    quote belongs to the latest completed session but predates its 15:00
+    close; once a quote at/after the close is cached, every closed phase stays
+    network-silent again.
+    """
+
+    observed = (at or _now()).astimezone(CN_TZ)
+    close_at = _latest_completed_session_close(observed)
+    if close_at is None:
+        return False
+    # Settlement buffer: a 15:00:0x capture must not lock in an unsettled
+    # auction print, and it must still leave retries for the rest of the day.
+    if observed < close_at + timedelta(seconds=FINAL_CLOSE_CAPTURE_GRACE_SECONDS):
+        return False
+    cached_at = _cached_freshest_quote_time()
+    if cached_at is None:
+        return False
+    if cached_at.date() != close_at.date() or cached_at >= close_at:
+        return False
+    with QUOTE_LOCK:
+        last_attempt = float(QUOTE_CACHE.get("final_capture_attempt_monotonic") or 0.0)
+    if last_attempt and time.monotonic() - last_attempt < FINAL_CLOSE_CAPTURE_RETRY_SECONDS:
+        return False
+    return True
+
+
+def _mark_final_close_capture_attempt() -> None:
+    """Record a final-close attempt only after the refresh lock's second gate."""
+
+    if not _final_close_capture_due():
+        return
+    with QUOTE_LOCK:
+        QUOTE_CACHE["final_capture_attempt_monotonic"] = time.monotonic()
+
+
 def _quote_refresh_enabled(at: datetime | None = None) -> bool:
     """Return whether a new network quote capture may start now.
 
     Keep this as the shared gate for browser-forced, scheduler, startup and
     decision-context paths.  Falling back to the phase check keeps tests and
     injected profiles written before ``quote_refresh_enabled`` compatible.
+    Closed phases stay network-silent except for the one-shot final-close
+    capture that repairs pre-close prices left over from the closing auction.
     """
 
-    profile = _background_refresh_profile(at)
+    observed = at or _now()
+    profile = _background_refresh_profile(observed)
     phase = str(profile.get("phase") or "").lower()
-    return bool(profile.get("quote_refresh_enabled", phase in {"auction", "open"}))
+    if bool(profile.get("quote_refresh_enabled", phase in {"auction", "open"})):
+        return True
+    return _final_close_capture_due(observed)
 
 
 def _position_news_ttl_seconds(at: datetime | None = None) -> float:
@@ -8702,7 +8791,13 @@ def _load_persisted_quote_cache() -> bool:
 
 
 def _cacheable_quote_instant(value: datetime) -> bool:
-    """Accept only timestamps that can be produced while quote refresh is enabled."""
+    """Accept live-session timestamps and completed-session settlement snapshots.
+
+    Public quote feeds keep re-stamping the closing print after 15:00 (Tencent,
+    for example, reports a 16:14 timestamp with the official close).  The
+    post-close final-close capture persists exactly such a snapshot, so the
+    accepted window extends through 18:00 while the session date is preserved.
+    """
 
     local = value.astimezone(CN_TZ)
     is_session_date, _ = _a_share_session_date(local.date())
@@ -8712,7 +8807,7 @@ def _cacheable_quote_instant(value: datetime) -> bool:
     return bool(
         daytime(9, 15) <= current <= daytime(9, 25)
         or daytime(9, 30) <= current <= daytime(11, 30)
-        or daytime(13, 0) <= current <= daytime(15, 0)
+        or daytime(13, 0) <= current <= daytime(18, 0)
     )
 
 
@@ -9206,6 +9301,7 @@ def _quote_worker() -> None:
             # before the first provider/network call.
             if not _quote_refresh_enabled():
                 return
+            _mark_final_close_capture_attempt()
             fresh = _build_quotes_payload()
         coverage = int((fresh.get("portfolio") or {}).get("quote_coverage_count") or 0)
         required = int((fresh.get("portfolio") or {}).get("position_count") or 0)
@@ -9274,6 +9370,7 @@ def _refresh_quotes_synchronously() -> bool:
             # session boundary.  Never let that wait turn into closed-phase I/O.
             if not _quote_refresh_enabled():
                 return False
+            _mark_final_close_capture_attempt()
             fresh = _build_quotes_payload()
         coverage = int((fresh.get("portfolio") or {}).get("quote_coverage_count") or 0)
         required = int((fresh.get("portfolio") or {}).get("position_count") or 0)
@@ -9424,12 +9521,9 @@ def get_quotes_payload(
     config_changed = _refresh_portfolio_config_if_changed()
     extras_changed = _refresh_extra_portfolios_if_changed()
     refresh_profile = _background_refresh_profile()
-    quote_refresh_enabled = bool(
-        refresh_profile.get(
-            "quote_refresh_enabled",
-            str(refresh_profile.get("phase") or "").lower() in {"auction", "open"},
-        )
-    )
+    # The one-shot post-close final-close capture is part of the shared gate,
+    # so a manual force refresh can also repair the stale pre-close cache.
+    quote_refresh_enabled = _quote_refresh_enabled()
     if force and quote_refresh_enabled:
         _refresh_quotes_synchronously()
     with PORTFOLIO_LOCK:

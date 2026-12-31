@@ -1,21 +1,15 @@
 #!/usr/bin/env python3
-"""Build the encrypted static site served by GitHub Pages."""
+"""Build the public static site served by GitHub Pages."""
 
 from __future__ import annotations
 
 import argparse
-import base64
 import json
-import os
 import re
 import shutil
 import time
 from pathlib import Path
 from typing import Any
-
-from cryptography.hazmat.primitives import hashes
-from cryptography.hazmat.primitives.ciphers.aead import AESGCM
-from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
 
 STATIC_FILES = (
     "index.html",
@@ -25,33 +19,18 @@ STATIC_FILES = (
     "autopilot.js",
     "vendor/echarts.min.js",
 )
+RESERVED_SNAPSHOTS = {"manifest.json", "manifest-export.json", "verify.json"}
 
 
 def log(message: str) -> None:
     print(f"[build] {message}", flush=True)
 
 
-def derive_key(password: str, meta: dict[str, Any]) -> bytes:
-    salt = base64.b64decode(str(meta["salt"]))
-    iterations = int(meta.get("iterations") or 210000)
-    kdf = PBKDF2HMAC(
-        algorithm=hashes.SHA256(),
-        length=32,
-        salt=salt,
-        iterations=iterations,
+def write_json(path: Path, payload: Any) -> None:
+    path.write_text(
+        json.dumps(payload, ensure_ascii=False, separators=(",", ":")),
+        encoding="utf-8",
     )
-    return kdf.derive(password.encode("utf-8"))
-
-
-def encrypt_bytes(key: bytes, plaintext: bytes) -> bytes:
-    iv = os.urandom(12)
-    ciphertext = AESGCM(key).encrypt(iv, plaintext, None)
-    return iv + ciphertext
-
-
-def encrypt_json(key: bytes, payload: Any) -> bytes:
-    raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-    return encrypt_bytes(key, raw)
 
 
 def rewrite_html(html: str, is_autopilot: bool) -> str:
@@ -97,14 +76,38 @@ def copy_static(source: Path, out: Path) -> None:
         )
 
 
+def validate_stock_list(static_api: Path) -> None:
+    path = static_api / "quotes.json"
+    if not path.is_file():
+        raise SystemExit("missing required public stock snapshot: quotes.json")
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        raise SystemExit(f"unreadable public stock snapshot: {exc}") from exc
+    positions = payload.get("positions") if isinstance(payload, dict) else None
+    if not isinstance(positions, list) or not positions:
+        raise SystemExit("public stock snapshot contains no positions; refusing to publish")
+
+
+def validate_portfolio_registry(static_api: Path) -> None:
+    path = static_api / "portfolios.json"
+    if not path.is_file():
+        raise SystemExit("missing required portfolio registry: portfolios.json")
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        raise SystemExit(f"unreadable portfolio registry: {exc}") from exc
+    portfolios = payload.get("portfolios") if isinstance(payload, dict) else None
+    if not isinstance(portfolios, list) or not portfolios:
+        raise SystemExit("portfolio registry is empty; refusing to publish")
+
+
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Build encrypted static dashboard")
+    parser = argparse.ArgumentParser(description="Build public static dashboard")
     parser.add_argument("--source", default="dashboard")
     parser.add_argument("--out", default="site")
     parser.add_argument("--export-dir", default="export", help="directory containing static-api/*.json")
-    parser.add_argument("--password", required=True)
-    parser.add_argument("--meta", default="build/crypto-meta.json")
-    parser.add_argument("--previous", default="", help="previous encrypted static-api cache")
+    parser.add_argument("--previous", default="", help="previous public static-api cache")
     parser.add_argument("--full", action="store_true", help="mark this build as a full refresh")
     args = parser.parse_args()
 
@@ -112,12 +115,6 @@ def main() -> int:
     out = Path(args.out)
     export_dir = Path(args.export_dir) / "static-api"
     previous = Path(args.previous) if args.previous else None
-    meta_path = Path(args.meta)
-    if not meta_path.is_file():
-        raise SystemExit(f"missing crypto metadata: {meta_path}")
-
-    meta = json.loads(meta_path.read_text(encoding="utf-8"))
-    key = derive_key(args.password, meta)
 
     if out.exists():
         shutil.rmtree(out)
@@ -141,14 +138,12 @@ def main() -> int:
     static_api = out / "static-api"
     static_api.mkdir(parents=True, exist_ok=True)
 
-    # Fresh exports are plaintext until this point. Encrypt, then delete the
-    # plaintext copy so the Pages artifact contains no readable position data.
     fresh_count = 0
     kept_previous: list[str] = []
     if not export_dir.is_dir():
         raise SystemExit(f"missing export directory: {export_dir}")
     for path in sorted(export_dir.glob("*.json")):
-        if path.name.startswith("manifest-export"):
+        if path.name in RESERVED_SNAPSHOTS:
             continue
         key_name = path.name[: -len(".json")]
         try:
@@ -156,50 +151,55 @@ def main() -> int:
         except Exception:
             log(f"skip unreadable export: {path.name}")
             continue
-        previous_file = previous / "static-api" / f"{key_name}.json.enc" if previous else None
+        previous_file = previous / "static-api" / path.name if previous else None
         if (
             isinstance(payload, dict)
             and payload.get("error_code") == "STATIC_EXPORT_FAILED"
             and previous_file
             and previous_file.is_file()
         ):
-            shutil.copy2(previous_file, static_api / f"{key_name}.json.enc")
+            shutil.copy2(previous_file, static_api / path.name)
             kept_previous.append(key_name)
         else:
-            (static_api / f"{key_name}.json.enc").write_bytes(encrypt_json(key, payload))
+            write_json(static_api / path.name, payload)
             fresh_count += 1
 
-    # Fast runs skip the slow endpoints; reuse the latest encrypted snapshot.
+    # Fast runs skip slow endpoints; reuse the latest public plaintext snapshot.
+    # The cache namespace is deliberately separate from the retired encrypted one.
     if previous and (previous / "static-api").is_dir():
-        for previous_file in sorted((previous / "static-api").glob("*.json.enc")):
+        for previous_file in sorted((previous / "static-api").glob("*.json")):
+            if previous_file.name in RESERVED_SNAPSHOTS:
+                continue
             target = static_api / previous_file.name
             if not target.exists():
                 shutil.copy2(previous_file, target)
-                kept_previous.append(previous_file.name[: -len(".json.enc")])
+                kept_previous.append(previous_file.name[: -len(".json")])
+
+    validate_stock_list(static_api)
+    validate_portfolio_registry(static_api)
 
     verify_payload = {
         "ok": True,
         "site": "a-stock-dashboard",
-        "version": 1,
+        "version": 2,
+        "public": True,
         "generated_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
     }
-    (static_api / "verify.json.enc").write_bytes(encrypt_json(key, verify_payload))
+    write_json(static_api / "verify.json", verify_payload)
 
     manifest_keys = sorted(
-        path.name[: -len(".json.enc")]
-        for path in static_api.glob("*.json.enc")
-        if path.name != "verify.json.enc"
+        path.name[: -len(".json")]
+        for path in static_api.glob("*.json")
+        if path.name not in RESERVED_SNAPSHOTS
     )
     manifest = {
         "generated_at": verify_payload["generated_at"],
         "full": bool(args.full),
+        "public": True,
         "count": len(manifest_keys),
         "keys": manifest_keys,
     }
-    (static_api / "manifest.json").write_text(
-        json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8"
-    )
-    shutil.copy2(meta_path, out / "crypto-meta.json")
+    write_json(static_api / "manifest.json", manifest)
 
     (out / "robots.txt").write_text("User-agent: *\nDisallow: /\n", encoding="utf-8")
     (out / "404.html").write_text(
@@ -210,7 +210,7 @@ def main() -> int:
 
     log(
         f"built {out} fresh={fresh_count} reused={len(set(kept_previous))} "
-        f"keys={len(manifest_keys)} full={bool(args.full)}"
+        f"keys={len(manifest_keys)} full={bool(args.full)} public=true"
     )
     return 0
 
