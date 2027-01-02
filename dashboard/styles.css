@@ -351,6 +351,7 @@ main {
   #portfolio-view > .personal-index-panel,
   #portfolio-view > .positions-panel,
   #portfolio-view > .watchlist-panel,
+  #portfolio-view > .autopilot-embedded,
   #portfolio-view > .section-nav {
     grid-column: 1 / -1;
   }
@@ -412,8 +413,9 @@ main {
   outline-offset: 1px;
 }
 
+/* 吸顶分区导航约 33px 高；锚点跳转后标题需完整露在导航下方 */
 section[id] {
-  scroll-margin-top: 8px;
+  scroll-margin-top: 44px;
 }
 
 .section-heading {
@@ -4399,6 +4401,51 @@ noscript {
 
 .autopilot-table td {
   vertical-align: top;
+}
+
+/* 自动盘表格列数少于主页 17 列持仓表，不继承其固定列宽与最小宽度 */
+.positions-table.autopilot-table {
+  min-width: 880px;
+  table-layout: auto;
+}
+
+.positions-table.autopilot-table th {
+  width: auto;
+}
+
+/* 主页内嵌自动盘区块 */
+.autopilot-embedded-heading {
+  flex-wrap: wrap;
+  gap: 6px 12px;
+}
+
+.autopilot-embedded-title {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.autopilot-embedded-title h2 {
+  margin: 0;
+}
+
+.autopilot-embedded-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.autopilot-subheading {
+  margin: 14px 10px 6px;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.autopilot-subheading .muted {
+  margin-left: 6px;
+  font-weight: 400;
 }
 
 /* ---------------------------------------------------------------- 衍生品风险仪表盘 */

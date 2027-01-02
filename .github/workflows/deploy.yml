@@ -70,8 +70,8 @@ jobs:
       - name: Test server and static exporter
         run: python -m unittest discover -s tests -v
 
-      - name: Test frontend adapters and desktop widget
-        run: node --test tests/static_api_shim.test.mjs tests/desktop_widget.test.mjs
+      - name: Test frontend adapters, embedded autopilot and desktop widget
+        run: node --test tests/static_api_shim.test.mjs tests/autopilot_embed.test.mjs tests/desktop_widget.test.mjs
 
       - name: Align quote-cache mtimes
         run: |
